@@ -1,0 +1,366 @@
+---
+title: "Projet modélisation statistique"
+author: "Zaynab Ezzahraouy et Nour Tagorti"
+format: pdf
+execute:
+  message: false
+  warning: false
+editor: visual
+---
+
+## Introduction
+
+Le cancer du sein est le cancer le plus fréquent chez la femme (CIRC/OMS, 2025). Son traitement dépend de trois marqueurs mesurés par immunohistochimie (IHC) : les récepteurs hormonaux ER et PR, et la protéine HER2 (Allison et al., 2020). Une tumeur ER+ peut ainsi être traitée par hormonothérapie. L'IHC reste pourtant une mesure en partie subjective, avec jusqu'à 20 % de résultats ER/PR potentiellement erronés (Hammond et al., 2010). Le RNA-seq, qui mesure l'expression de tous les gènes dont *ESR1*, offre une mesure complémentaire, et des travaux ont déjà prédit le statut ER à partir de l'expression génique (Bastani et al., 2013 ; Yoon et al., 2020). Dans ce projet, nous construisons et comparons des modèles qui prédisent le statut ER à partir des données RNA-seq de la cohorte TCGA-BRCA (TCGA Network, 2012). Comme ces modèles sont entraînés sur l'IHC, ils ne peuvent pas la surpasser sur ses propres termes. Notre question est donc la suivante : le RNA-seq reproduit-il le statut IHC, et les désaccords entre modèle et IHC signalent-ils des cas douteux ? Nous examinerons ces désaccords à l'aide d'un critère indépendant, comme la survie.
+
+## Récupération et préparation des données
+
+Les données TCGA-BRCA sont hébergées sur le serveur public GDC (Genomic Data Commons) du National Cancer Institute. Pour y accéder depuis R, nous utilisons le package TCGAbiolinks (Colaprico et al., 2016), qui interroge le serveur, télécharge les fichiers et les assemble en un objet R. Nous l'avons téléchargé une seule fois en utilisant les commande :
+
+`install.packages("BiocManager")`
+
+`BiocManager::install("TCGAbiolinks")`.
+
+De plus TCGAbiolinks s'appuie sur des packages de manipulation de données (dplyr, tibble…) qui doivent être à jour pour qu'il fonctionne ; nous les avons donc mis à jour, en suivant la documentation officielle du package : <https://bioconductor.org/packages/TCGAbiolinks>
+
+Nous les avons mis à jour avec `install.packages(c("dplyr", "tibble", "tidyr", "purrr", "vctrs", "rlang", "cli"))`.
+
+```{r}
+#| message: false
+library(TCGAbiolinks)
+library(SummarizedExperiment) # Pour la manipulation des objets téléchargés
+```
+
+Nous affichons le nombre de fichiers trouvés et leur répartition par type d'échantillon (tumeur primaire, tissu normal, métastase).
+
+```{r}
+query_expr <- GDCquery(
+  project       = "TCGA-BRCA",
+  data.category = "Transcriptome Profiling",
+  data.type     = "Gene Expression Quantification",
+  workflow.type = "STAR - Counts"
+)
+
+res <- getResults(query_expr)
+dim(res)
+table(res$sample_type)
+
+```
+selection que des premières tumerus ? 
+```{r}
+query_tumeur <- GDCquery(
+  project       = "TCGA-BRCA",
+  data.category = "Transcriptome Profiling",
+  data.type     = "Gene Expression Quantification",
+  workflow.type = "STAR - Counts",
+  sample.type   = "Primary Tumor"
+)
+```
+
+```{r}
+#| eval: false
+GDCdownload(query_tumeur, files.per.chunk = 50)
+donnees <- GDCprepare(query_tumeur)
+saveRDS(donnees, "donnees_brca.rds")
+```
+
+L'objet assemblé contient plusieurs versions des données d'expression. Nous ne gardons que les comptages bruts (« unstranded »), ainsi que les informations sur les échantillons et sur les gènes, puis nous les sauvegardons séparément pour alléger la mémoire.
+
+```{r}
+#| eval: false
+comptages <- assay(donnees, "unstranded")
+infos_echantillons <- as.data.frame(colData(donnees))
+infos_genes <- as.data.frame(rowData(donnees))
+
+rm(donnees)
+gc()
+
+saveRDS(comptages, "comptages.rds")
+saveRDS(infos_echantillons, "infos_echantillons.rds")
+saveRDS(infos_genes, "infos_genes.rds")
+
+dim(comptages)
+```
+
+Le statut ER mesuré par immunohistochimie ne fait pas partie des données d'expression. Il se trouve dans le supplément clinique de TCGA (format « BCR Biotab »), que nous téléchargeons séparément ([vignette clinique TCGAbiolinks](https://bioconductor.org/packages/release/bioc/vignettes/TCGAbiolinks/inst/doc/clinical.html)).
+
+```{r}
+#| eval: false
+query_clin <- GDCquery(
+  project       = "TCGA-BRCA",
+  data.category = "Clinical",
+  data.type     = "Clinical Supplement",
+  data.format   = "BCR Biotab"
+)
+GDCdownload(query_clin)
+clinique_liste <- GDCprepare(query_clin)
+
+clinique <- as.data.frame(clinique_liste$clinical_patient_brca)
+saveRDS(clinique, "clinique.rds")
+
+dim(clinique)
+table(clinique$er_status_by_ihc)
+```
+
+Les données ayant été téléchargées une fois, nous les rechargeons depuis les fichiers sauvegardés.
+
+```{r}
+comptages <- readRDS("comptages.rds")
+clinique  <- readRDS("clinique.rds")
+dim(comptages)
+table(clinique$er_status_by_ihc)
+```
+
+Les deux premières lignes du fichier clinique décrivent les colonnes et ne correspondent pas à des patientes : nous les retirons. Nous créons ensuite la variable ER, qui vaut « Positive » ou « Negative », et NA (manquant) pour les statuts non évalués ou indéterminés.
+
+```{r}
+clinique <- clinique[-c(1, 2), ]
+
+clinique$ER <- NA
+clinique$ER[clinique$er_status_by_ihc == "Positive"] <- "Positive"
+clinique$ER[clinique$er_status_by_ihc == "Negative"] <- "Negative"
+clinique$ER <- factor(clinique$ER, levels = c("Negative", "Positive"))
+
+table(clinique$ER, useNA = "always")
+```
+
+Les identifiants des échantillons d'expression contiennent celui de la patiente (12 premiers caractères). Nous l'extrayons, nous gardons un seul échantillon par patiente pour que les observations soient indépendantes, puis nous ne gardons que les patientes présentes dans les deux tableaux.
+
+```{r}
+id_patiente <- substr(colnames(comptages), 1, 12)
+
+# un seul échantillon par patiente
+doublon <- duplicated(id_patiente)
+sum(doublon)
+comptages <- comptages[, !doublon]
+id_patiente <- id_patiente[!doublon]
+colnames(comptages) <- id_patiente
+
+# patientes communes aux deux tableaux
+communes <- intersect(colnames(comptages), clinique$bcr_patient_barcode)
+length(communes)
+
+comptages <- comptages[, communes]
+clinique <- clinique[match(communes, clinique$bcr_patient_barcode), ]
+
+all(colnames(comptages) == clinique$bcr_patient_barcode)
+```
+
+Sur les 60 660 « gènes », beaucoup ne codent pas de protéine ou sont presque jamais exprimés. Ils n'apportent pas d'information et alourdissent les calculs. Nous gardons les gènes codant des protéines, puis ceux qui ont au moins 10 lectures chez au moins 10 % des patientes. Ce filtre ne tient pas compte du statut ER, pour ne pas biaiser les tests de la suite.
+
+```{r}
+infos_genes <- readRDS("infos_genes.rds")
+
+codant <- infos_genes$gene_type == "protein_coding"
+comptages <- comptages[codant, ]
+infos_genes <- infos_genes[codant, ]
+
+nb_patientes_ok <- rowSums(comptages >= 10)
+garder <- nb_patientes_ok >= 0.10 * ncol(comptages)
+comptages <- comptages[garder, ]
+infos_genes <- infos_genes[garder, ]
+
+dim(comptages)
+```
+
+Pour rendre les tumeurs comparables, nous divisons les comptages de chaque tumeur par son nombre total de lectures (normalisation en « comptages par million », CPM), puis nous appliquons un log2 pour réduire l'asymétrie des données.
+
+```{r}
+total_lectures <- colSums(comptages)
+cpm <- t(t(comptages) / total_lectures) * 1e6
+expression <- log2(cpm + 1)
+
+saveRDS(expression, "expression_log2cpm.rds")
+saveRDS(clinique, "clinique_propre.rds")
+dim(expression)
+```
+
+Avant toute modélisation, nous vérifions que les données sont cohérentes : le gène ESR1, qui code le récepteur ER, doit être nettement plus exprimé dans les tumeurs ER+ que dans les tumeurs ER−.
+
+```{r}
+ligne_esr1 <- which(infos_genes$gene_name == "ESR1")
+esr1 <- expression[ligne_esr1, ]
+
+boxplot(esr1 ~ clinique$ER,
+        xlab = "Statut ER (IHC)", ylab = "Expression ESR1 (log2 CPM)",
+        main = "Expression de ESR1 selon le statut ER")
+```
+
+Pour l'enregistrement
+
+```{r}
+saveRDS(infos_genes, "infos_genes_propre.rds")
+getwd()
+```
+On recharge les fichiers ( on le fera pour chaque session )
+```{r}
+expression <- readRDS("expression_log2cpm.rds")
+clinique <- readRDS("clinique_propre.rds")
+infos_genes <- readRDS("infos_genes_propre.rds")
+```
+On va chercher les données cliniques qui pourrait être utile pour plus tard ( c'est à titre indicatif on sais pa s si ils sont vraiment importants)
+```{r}
+grep("age|menopause|stage|histolog", names(clinique), value = TRUE)
+```
+on garde juste le statut ménopausale , historigical type : , age, stage de la tumeur 
+
+```{r}
+table(clinique$menopause_status, useNA = "always")
+table(clinique$ajcc_pathologic_tumor_stage, useNA = "always")
+table(clinique$histological_type, useNA = "always")
+summary(as.numeric(clinique$age_at_diagnosis))
+```
+
+
+Age
+```{r}
+clinique$age <- as.numeric(clinique$age_at_diagnosis)
+summary(clinique$age)
+```
+Menopause ( on fusionne Pre et Peri car Peri faible nombre risque de destabiliser les coefficientsmais d'un pont de vu mediacle peri et pre ont otutes les deux activités hormonale et selon al source "Peduzzi et al. (1996), J Clin Epidemiol : c'est la règle d'environ 10 événements par coefficient estimé (résumée sur Wikipédia, « One in ten rule »). Elle explique pourquoi une catégorie de 20 patientes donne un coefficient instable.
+" on peut faire ce choix dans ce cas )
+```{r}
+meno <- clinique$menopause_status
+
+clinique$menopause <- NA
+clinique$menopause[grepl("^Pre", meno)]  <- "Pre"
+clinique$menopause[grepl("^Peri", meno)] <- "Peri"
+clinique$menopause[grepl("^Post", meno)] <- "Post"
+clinique$menopause <- factor(clinique$menopause, levels = c("Pre", "Peri", "Post"))
+
+table(clinique$menopause, useNA = "always")
+```
+Certaines catégories cliniques sont peu représentées (stade IV : 20 patientes ; périménopause : 39). Plutôt que de les regrouper arbitrairement, nous les conservons et stabiliserons l'estimation de leurs coefficients par une pénalisation ridge (étape 4). Pour l'histologie, les types rares (moins de 30 patientes chacun) sont regroupés en une catégorie « Autre ». »
+histologie 
+```{r}
+histo_brut <- clinique$histological_type
+
+clinique$histologie <- "Autre"
+clinique$histologie[histo_brut == "Infiltrating Ductal Carcinoma"]  <- "Canalaire"
+clinique$histologie[histo_brut == "Infiltrating Lobular Carcinoma"] <- "Lobulaire"
+clinique$histologie[histo_brut == "[Not Available]"] <- NA
+clinique$histologie <- factor(clinique$histologie,
+                              levels = c("Canalaire", "Lobulaire", "Autre"))
+
+table(clinique$histologie, useNA = "always")
+```
+
+Type histologique. La variable brute comporte 8 modalités très déséquilibrées : carcinome canalaire infiltrant (783), lobulaire infiltrant (203), puis des types rares : « Other, specify » (45), mixte (29), mucineux (17), métaplasique (9), médullaire (6) et « NOS » (1). Une patiente n'a pas d'histologie renseignée ([Not Available]) et est codée comme manquante.
+
+Nous regroupons les six types rares dans une modalité « Autre » (107 patientes), pour trois raisons :
+
+Estimation : une modalité de 1 à 9 patientes ne permet pas d'estimer un coefficient de manière fiable. La règle empirique d'environ 10 événements par paramètre (Peduzzi et al., 1996) ne peut pas être respectée.
+Découpage apprentissage/test : une modalité très rare risque d'être absente de l'un des deux jeux. Le modèle ne pourrait alors pas prédire les patientes concernées.
+Pertinence : canalaire et lobulaire sont les deux grands types histologiques du cancer du sein, et représentent ici 90 % des patientes.
+
+Ces patientes ne sont pas mises en données manquantes, car leur diagnostic est connu. La modalité « Autre » est hétérogène : elle réunit des types dont le profil hormonal diffère (les carcinomes métaplasiques sont souvent ER−, les mucineux souvent ER+). Son coefficient sera donc interprété avec prudence.
+
+Contrairement au stade et au statut ménopausique, où les plus petites modalités comptent encore 20 et 39 patientes et peuvent être stabilisées par une pénalisation ridge (étape 4), les modalités histologiques rares sont trop petites pour être conservées séparément.
+```{r}
+stade_brut <- clinique$ajcc_pathologic_tumor_stage
+
+clinique$stade <- NA
+clinique$stade[stade_brut %in% c("Stage I", "Stage IA", "Stage IB")] <- "I"
+clinique$stade[stade_brut %in% c("Stage II", "Stage IIA", "Stage IIB")] <- "II"
+clinique$stade[stade_brut %in% c("Stage III", "Stage IIIA", "Stage IIIB", "Stage IIIC")] <- "III"
+clinique$stade[stade_brut == "Stage IV"] <- "IV"
+clinique$stade <- factor(clinique$stade, levels = c("I", "II", "III", "IV"))
+
+table(clinique$stade, useNA = "always")
+```
+
+
+
+
+```{r}
+par(mfrow = c(2, 2))
+
+hist(clinique$age, main = "Âge au diagnostic", xlab = "Âge (années)")
+barplot(table(clinique$menopause), main = "Statut ménopausique")
+barplot(table(clinique$stade), main = "Stade")
+barplot(table(clinique$histologie), main = "Type histologique")
+
+par(mfrow = c(1, 1))
+```
+varizbles manquantes 
+```{r}
+variables <- c("ER", "age", "menopause", "stade", "histologie")
+clinique_courte <- clinique[, variables]
+
+nb_na <- colSums(is.na(clinique_courte))
+pct_na <- round(100 * nb_na / nrow(clinique_courte), 1)
+
+data.frame(nb_na, pct_na)
+```
+```{r}
+complete <- complete.cases(clinique_courte)
+sum(complete)
+```
+```{r}
+round(prop.table(table(clinique$menopause, clinique$ER), 1), 2)
+round(prop.table(table(clinique$stade, clinique$ER), 1), 2)
+round(prop.table(table(clinique$histologie, clinique$ER), 1), 2)
+tapply(clinique$age, clinique$ER, median, na.rm = TRUE)
+```
+« Le statut ER varie peu selon le statut ménopausique (22 à 28 % de tumeurs ER−) et le stade (17 à 25 %). Les patientes ER− sont légèrement plus jeunes (âge médian 55 ans contre 59). Le seul écart marqué concerne le type histologique : 4 % seulement des carcinomes lobulaires sont ER−, contre 27 % des canalaires. La clinique semble donc peu informative sur le statut ER, ce que nous vérifierons à l'étape 4. »
+```{r}
+boxplot(age ~ ER, data = clinique,
+        xlab = "Statut ER (IHC)", ylab = "Âge (années)",
+        main = "Âge selon le statut ER")
+```
+```{r}
+par(mfrow = c(2, 2))
+
+boxplot(age ~ ER, data = clinique,
+        xlab = "Statut ER", ylab = "Âge (années)", main = "Âge selon ER")
+
+barplot(t(prop.table(table(clinique$menopause, clinique$ER), 1)),
+        main = "Ménopause", ylab = "Proportion", legend.text = TRUE)
+
+barplot(t(prop.table(table(clinique$stade, clinique$ER), 1)),
+        main = "Stade", ylab = "Proportion")
+
+barplot(t(prop.table(table(clinique$histologie, clinique$ER), 1)),
+        main = "Histologie", ylab = "Proportion")
+
+par(mfrow = c(1, 1))
+```
+« Le statut ER est manquant pour 50 patientes (4,6 %), exclues des analyses supervisées. Parmi les variables cliniques, l'âge est complet, l'histologie et le stade sont presque complets (0,1 % et 2,2 % de manquants), tandis que le statut ménopausique est manquant pour 11,2 % des patientes. C'est cette variable qui motivera le traitement des données manquantes à l'étape 4. »
+```{r}
+clinique_nettoyee <- clinique[, c("bcr_patient_barcode", "ER",
+                                  "age", "menopause", "stade", "histologie")]
+saveRDS(clinique_nettoyee, "clinique_nettoyee.rds")
+```
+
+```{r}
+toutes_valeurs <- as.vector(expression)
+
+summary(toutes_valeurs)
+hist(toutes_valeurs, breaks = 100,
+     main = "Distribution de l'expression (log2 CPM)",
+     xlab = "log2(CPM + 1)")
+```
+« La distribution de l'expression est bimodale : un pic proche de 0 correspond aux gènes non exprimés chez une partie des patientes, et un mode autour de 5 (log2 CPM) correspond aux gènes exprimés. »
+```{r}
+variance_genes <- apply(expression, 1, var)
+
+ordre <- order(variance_genes, decreasing = TRUE)
+top10 <- ordre[1:10]
+
+data.frame(gene = infos_genes$gene_name[top10],
+           variance = round(variance_genes[top10], 2))
+```
+
+« Parmi les 10 gènes les plus variables, trois (CLEC3A, TFF1, CPB1) figurent parmi les gènes prédicteurs identifiés par Yoon et al. (2020), dont deux pour le statut ER. Bien que ce classement ne tienne pas compte du statut ER, il suggère que ce statut est l'une des principales sources de variabilité de l'expression. »
+```{r}
+top12 <- ordre[1:12]
+
+par(mfrow = c(3, 4))
+for (i in top12) {
+  boxplot(expression[i, ] ~ clinique$ER,
+          main = infos_genes$gene_name[i], xlab = "", ylab = "log2 CPM")
+}
+par(mfrow = c(1, 1))
+```
+Pour explorer les gènes sans a priori, nous les avons classés selon leur variance entre patientes, un gène peu variable ne pouvant pas discriminer les tumeurs. Parmi les 12 gènes les plus variables, 10 sont plus exprimés dans les tumeurs ER+, et 2 ne montrent pas de différence. Cette observation préliminaire suggère un lien entre le statut ER et les principales variations d'expression. Nous le vérifierons par l'ACP (étape 6)
+
+

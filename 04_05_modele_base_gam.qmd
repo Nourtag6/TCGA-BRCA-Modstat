@@ -1,0 +1,320 @@
+---
+title: "Étapes 4 et 5 : modèle de base, clinique, données manquantes et GAM"
+author: "Zaynab Ezzahraouy et Nour Tagorti"
+format: pdf
+execute:
+  message: false
+  warning: false
+---
+
+## Packages
+
+Nous utilisons les packages des méthodes du cours : `pROC` pour la courbe ROC et l'AUC (cours 2), `mice` pour l'imputation multiple (cours 5), `glmnet` pour la régression ridge (cours 3) et `mgcv` pour les GAM (cours 6). Ils s'installent une seule fois avec `install.packages(c("pROC", "mice", "glmnet", "mgcv"))`.
+
+```{r}
+library(pROC)
+library(mice)
+library(glmnet)
+library(mgcv)
+```
+
+## Chargement des données
+
+Nous rechargeons les tableaux d'apprentissage et de test construits à l'étape 3. Le modèle de base n'utilise que le statut ER, la clinique et le gène ESR1 : nous ne gardons que ces colonnes, et renommons ESR1 en `esr1` pour simplifier l'écriture des formules.
+
+```{r}
+donnees_train <- readRDS("donnees_train_bonferroni.rds")
+donnees_test  <- readRDS("donnees_test_bonferroni.rds")
+
+colonnes <- c("bcr_patient_barcode", "ER", "age", "menopause",
+              "stade", "histologie", "ESR1")
+train <- donnees_train[, colonnes]
+test  <- donnees_test[, colonnes]
+names(train)[names(train) == "ESR1"] <- "esr1"
+names(test)[names(test) == "ESR1"]   <- "esr1"
+
+dim(train)
+dim(test)
+table(train$ER)
+```
+
+# Partie A : modèles linéaires
+
+## A1. Modèle de base : ER ~ ESR1
+
+Nous ajustons une régression logistique du statut ER sur l'expression d'ESR1, sur le jeu d'apprentissage.
+
+```{r}
+m1 <- glm(ER ~ esr1, family = binomial, data = train)
+summary(m1)
+```
+
+Le coefficient d'ESR1 s'interprète en odds ratio : `exp(coef)` donne le facteur multiplicatif de la cote d'être ER+ quand l'expression d'ESR1 augmente de 1 (soit un doublement de l'expression, l'échelle étant en log2).
+
+```{r}
+exp(coef(m1))
+exp(confint(m1))
+```
+
+Nous traçons la courbe ROC du modèle sur le jeu d'apprentissage, pour décrire son ajustement. L'évaluation finale se fera sur le jeu de test, à la fin.
+
+```{r}
+proba_train_m1 <- predict(m1, type = "response")
+roc_train_m1 <- roc(train$ER, proba_train_m1, levels = c("Negative", "Positive"))
+auc(roc_train_m1)
+plot(roc_train_m1, main = "Courbe ROC (apprentissage) : ER ~ ESR1")
+```
+
+## A2. Données manquantes de la clinique
+
+Avant d'ajouter la clinique, nous étudions ses valeurs manquantes dans le jeu d'apprentissage.
+
+```{r}
+variables_clin <- c("age", "menopause", "stade", "histologie")
+colSums(is.na(train[, variables_clin]))
+sum(complete.cases(train[, variables_clin]))
+```
+
+Le cours distingue les mécanismes MCAR (manquant complètement au hasard), MAR (manquant au hasard, conditionnellement aux variables observées) et MNAR. Pour savoir si les manquants de la ménopause sont liés aux autres variables, nous comparons les patientes avec et sans ménopause renseignée.
+
+```{r}
+meno_manquante <- is.na(train$menopause)
+
+tapply(train$age, meno_manquante, median)
+round(prop.table(table(meno_manquante, train$ER), 1), 2)
+round(prop.table(table(meno_manquante, train$stade), 1), 2)
+```
+
+Nous comparons ensuite deux approches : l'analyse en cas complets, qui retire les patientes ayant au moins un manquant, et l'imputation multiple par `mice` (cours 5).
+
+### Analyse en cas complets
+
+```{r}
+train_cc <- train[complete.cases(train[, variables_clin]), ]
+nrow(train_cc)
+
+m2_cc <- glm(ER ~ esr1 + age + menopause + stade + histologie,
+             family = binomial, data = train_cc)
+summary(m2_cc)
+```
+
+### Imputation multiple
+
+Nous créons 5 jeux de données complétés, en n'imputant que les variables cliniques. Le modèle est ajusté sur chacun, puis les résultats sont combinés (règles de Rubin, fonction `pool`). La graine fixe le tirage aléatoire de l'imputation.
+
+```{r}
+train_imp <- train[, c("ER", "esr1", variables_clin)]
+
+set.seed(2026)
+imputation <- mice(train_imp, m = 5, printFlag = FALSE)
+
+m2_imp <- with(imputation,
+               glm(ER ~ esr1 + age + menopause + stade + histologie,
+                   family = binomial))
+summary(pool(m2_imp))
+```
+
+Nous comparons les coefficients obtenus par les deux approches.
+
+```{r}
+coef_cc <- coef(m2_cc)
+coef_imp <- summary(pool(m2_imp))$estimate
+
+data.frame(cas_complets = round(coef_cc, 3),
+           imputation = round(coef_imp, 3))
+```
+
+## A3. Apport de la clinique
+
+Pour comparer ESR1 seul et ESR1 + clinique, les deux modèles doivent être ajustés sur les mêmes patientes. Nous réajustons donc le modèle ESR1 seul sur les cas complets, puis comparons les deux modèles par l'AIC, le BIC et le test du rapport de vraisemblance (cours 2).
+
+```{r}
+m1_cc <- glm(ER ~ esr1, family = binomial, data = train_cc)
+
+AIC(m1_cc, m2_cc)
+BIC(m1_cc, m2_cc)
+anova(m1_cc, m2_cc, test = "Chisq")
+```
+
+## A4. Régression ridge
+
+Certaines modalités cliniques sont peu représentées (stade IV, périménopause), ce qui rend leurs coefficients instables. La régression ridge (cours 3) pénalise la vraisemblance pour réduire ces coefficients vers 0. `glmnet` demande une matrice de variables explicatives : `model.matrix` transforme les variables à catégories en indicatrices 0/1. Le paramètre de pénalisation λ est choisi par validation croisée (10 blocs) sur le jeu d'apprentissage.
+
+```{r}
+x_train <- model.matrix(ER ~ esr1 + age + menopause + stade + histologie,
+                        data = train_cc)[, -1]
+y_train <- train_cc$ER
+
+set.seed(2026)
+cv_ridge <- cv.glmnet(x_train, y_train, family = "binomial",
+                      alpha = 0, type.measure = "auc")
+plot(cv_ridge)
+cv_ridge$lambda.min
+```
+
+Nous comparons les coefficients de la logistique classique et de la ridge.
+
+```{r}
+coef_ridge <- as.vector(coef(cv_ridge, s = "lambda.min"))
+
+data.frame(classique = round(coef(m2_cc), 3),
+           ridge = round(coef_ridge, 3))
+```
+
+Les variables n'étant pas sur la même échelle, `glmnet` les standardise automatiquement avant la pénalisation, puis renvoie les coefficients sur l'échelle d'origine.
+
+# Partie B : GAM
+
+## B1. Effet non linéaire d'ESR1 et de l'âge
+
+Nous reprenons le modèle avec clinique en remplaçant les effets linéaires des variables continues (ESR1, âge) par des fonctions lisses estimées par splines pénalisées (cours 6). Les variables à catégories restent en effets classiques.
+
+```{r}
+gam2 <- gam(ER ~ s(esr1) + s(age) + menopause + stade + histologie,
+            family = binomial, data = train_cc, method = "REML")
+summary(gam2)
+```
+
+Dans le résumé, l'`edf` (degrés de liberté effectifs) mesure la courbure de chaque effet : un edf proche de 1 correspond à une droite, un edf plus grand à une courbe.
+
+```{r}
+par(mfrow = c(1, 2))
+plot(gam2, select = 1, shade = TRUE, main = "Effet de ESR1")
+plot(gam2, select = 2, shade = TRUE, main = "Effet de l'âge")
+par(mfrow = c(1, 1))
+```
+## B2. Linéaire ou non linéaire ?
+```{r}
+gam1 <- gam(ER ~ s(esr1), family = binomial, data = train, method = "REML")
+summary(gam1)
+plot(gam1, shade = TRUE, main = "Effet de ESR1")
+AIC(m1, gam1)
+anova(m1, gam1, test = "Chisq")
+```
+
+
+
+Nous comparons le GAM au modèle linéaire équivalent par l'AIC, sur le jeu d'apprentissage.
+
+```{r}
+AIC(m2_cc, gam2)
+```
+
+Nous faisons la même comparaison pour le modèle ESR1 seul.
+
+
+# Évaluation finale sur le jeu de test
+
+Les modèles ont tous été choisis sur le jeu d'apprentissage. Nous les évaluons maintenant une seule fois sur le jeu de test, avec les fonctions communes à l'équipe (`fonctions_evaluation.R`), pour que toutes les métriques soient calculées de la même façon pour tous les modèles du projet.
+
+```{r}
+source("fonctions_evaluation.R")
+```
+
+## Seuils de décision
+
+Les métriques comme la sensibilité ou la spécificité dépendent d'un seuil de probabilité. Nous rapportons deux seuils : 0,5 (seuil par défaut) et le seuil de Youden, qui maximise sensibilité + spécificité. Le seuil de Youden est calculé sur le jeu d'apprentissage, puis appliqué tel quel au test, pour ne pas utiliser le test dans un choix.
+
+```{r}
+proba_app_m1    <- predict(m1, type = "response")
+proba_app_m2    <- predict(m2_cc, type = "response")
+proba_app_ridge <- as.vector(predict(cv_ridge, newx = x_train,
+                                     s = "lambda.min", type = "response"))
+proba_app_gam1  <- predict(gam1, type = "response")
+proba_app_gam2  <- predict(gam2, type = "response")
+
+seuil_m1    <- seuil_youden(train$ER, proba_app_m1)
+seuil_m2    <- seuil_youden(train_cc$ER, proba_app_m2)
+seuil_ridge <- seuil_youden(train_cc$ER, proba_app_ridge)
+seuil_gam1  <- seuil_youden(train$ER, proba_app_gam1)
+seuil_gam2  <- seuil_youden(train_cc$ER, proba_app_gam2)
+```
+
+## Prédictions sur le test
+
+Les modèles avec clinique ne peuvent prédire que les patientes sans valeur manquante : nous évaluons donc tous les modèles sur les mêmes patientes de test complètes, pour que les métriques soient comparables.
+
+```{r}
+test_cc <- test[complete.cases(test[, variables_clin]), ]
+nrow(test_cc)
+table(test_cc$ER)
+
+x_test <- model.matrix(ER ~ esr1 + age + menopause + stade + histologie,
+                       data = test_cc)[, -1]
+
+proba_m1    <- predict(m1, newdata = test_cc, type = "response")
+proba_m2    <- predict(m2_cc, newdata = test_cc, type = "response")
+proba_ridge <- as.vector(predict(cv_ridge, newx = x_test,
+                                 s = "lambda.min", type = "response"))
+proba_gam1  <- predict(gam1, newdata = test_cc, type = "response")
+proba_gam2  <- predict(gam2, newdata = test_cc, type = "response")
+```
+
+## Tableau des métriques
+
+Pour chaque modèle, nous calculons toutes les métriques au seuil 0,5 et au seuil de Youden.
+
+```{r}
+metriques <- rbind(
+  evaluer("ESR1 (seuil 0.5)", test_cc$ER, proba_m1, 0.5, "4-5"),
+  evaluer("ESR1 (Youden)", test_cc$ER, proba_m1, seuil_m1, "4-5"),
+  evaluer("ESR1 + clinique (seuil 0.5)", test_cc$ER, proba_m2, 0.5, "4-5"),
+  evaluer("ESR1 + clinique (Youden)", test_cc$ER, proba_m2, seuil_m2, "4-5"),
+  evaluer("Ridge ESR1 + clinique (seuil 0.5)", test_cc$ER, proba_ridge, 0.5, "4-5"),
+  evaluer("Ridge ESR1 + clinique (Youden)", test_cc$ER, proba_ridge, seuil_ridge, "4-5"),
+  evaluer("GAM ESR1 (seuil 0.5)", test_cc$ER, proba_gam1, 0.5, "4-5"),
+  evaluer("GAM ESR1 (Youden)", test_cc$ER, proba_gam1, seuil_gam1, "4-5"),
+  evaluer("GAM ESR1 + clinique (seuil 0.5)", test_cc$ER, proba_gam2, 0.5, "4-5"),
+  evaluer("GAM ESR1 + clinique (Youden)", test_cc$ER, proba_gam2, seuil_gam2, "4-5")
+)
+metriques
+```
+
+## Courbes ROC
+
+```{r}
+niveaux <- c("Negative", "Positive")
+roc_m1    <- roc(test_cc$ER, proba_m1, levels = niveaux, quiet = TRUE)
+roc_m2    <- roc(test_cc$ER, proba_m2, levels = niveaux, quiet = TRUE)
+roc_ridge <- roc(test_cc$ER, proba_ridge, levels = niveaux, quiet = TRUE)
+roc_gam1  <- roc(test_cc$ER, proba_gam1, levels = niveaux, quiet = TRUE)
+roc_gam2  <- roc(test_cc$ER, proba_gam2, levels = niveaux, quiet = TRUE)
+
+plot(roc_m1, col = "black", main = "Courbes ROC sur le jeu de test")
+plot(roc_m2, col = "blue", add = TRUE)
+plot(roc_ridge, col = "red", add = TRUE)
+plot(roc_gam1, col = "darkgreen", add = TRUE)
+plot(roc_gam2, col = "orange", add = TRUE)
+legend("bottomright",
+       legend = c("ESR1", "ESR1 + clinique", "Ridge ESR1 + clinique",
+                  "GAM ESR1", "GAM ESR1 + clinique"),
+       col = c("black", "blue", "red", "darkgreen", "orange"), lwd = 2)
+```
+```{r}
+roc.test(roc_m1, roc_gam1, method = "delong")
+roc.test(roc_m1, roc_m2, method = "delong")
+roc.test(roc_m1, roc_ridge, method = "delong")
+
+print(metriques[, c("modele", "AUC", "AUC_IC_bas", "AUC_IC_haut",
+                    "brier", "log_loss", "MCC")])
+```
+
+## Sauvegarde
+
+Nous sauvegardons les métriques (en .csv, pour la comparaison finale de tous les modèles du projet), les probabilités prédites sur le test (pour d'éventuels tests de comparaison entre modèles) et les modèles.
+
+```{r}
+write.csv(metriques, "metriques_etapes_4_5.csv", row.names = FALSE)
+
+predictions_test <- data.frame(
+  bcr_patient_barcode = test_cc$bcr_patient_barcode,
+  ER = test_cc$ER,
+  ESR1 = proba_m1, ESR1_clinique = proba_m2, ridge = proba_ridge,
+  GAM_ESR1 = proba_gam1, GAM_ESR1_clinique = proba_gam2
+)
+write.csv(predictions_test, "predictions_test_etapes_4_5.csv", row.names = FALSE)
+
+saveRDS(list(m1 = m1, m2_cc = m2_cc, cv_ridge = cv_ridge,
+             gam1 = gam1, gam2 = gam2),
+        "modeles_etapes_4_5.rds")
+```
